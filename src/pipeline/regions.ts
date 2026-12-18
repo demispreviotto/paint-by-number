@@ -37,6 +37,9 @@ export function labelComponents(ids: Uint8Array, w: number, h: number): Componen
   return { comp, count, area: Int32Array.from(areas), color: Uint8Array.from(colors) };
 }
 
+const colorDistance = (lab: Float32Array, a: number, b: number) =>
+  Math.hypot(lab[a * 3] - lab[b * 3], lab[a * 3 + 1] - lab[b * 3 + 1], lab[a * 3 + 2] - lab[b * 3 + 2]);
+
 /** 3x3 majority filter on color ids; removes single-pixel noise and ragged edges. Returns a new array. */
 export function modeFilter(ids: Uint8Array, w: number, h: number, passes: number): Uint8Array {
   let src: Uint8Array = ids;
@@ -77,13 +80,24 @@ export function modeFilter(ids: Uint8Array, w: number, h: number, passes: number
 /**
  * Merge every component smaller than `minArea` into the neighbor it shares the longest border with
  * (ties go to the larger neighbor). Mutates `ids`. Repeats until stable so chains of specks collapse.
+ * With `scale` (per pixel), a component's threshold is minArea times its mean scale.
+ * With `colors` (Lab triples per id), the neighbor of the closest color wins instead, border length
+ * breaking ties.
  */
-export function mergeSmallRegions(ids: Uint8Array, w: number, h: number, minArea: number): void {
+export function mergeSmallRegions(
+  ids: Uint8Array, w: number, h: number, minArea: number, scale?: Float32Array, colors?: Float32Array,
+): void {
   const n = w * h;
   for (let iter = 0; iter < 30; iter++) {
     const { comp, count, area, color } = labelComponents(ids, w, h);
     const small: number[] = [];
-    for (let c = 0; c < count; c++) if (area[c] < minArea) small.push(c);
+    let limit: Float64Array | null = null;
+    if (scale) {
+      limit = new Float64Array(count);
+      for (let p = 0; p < n; p++) limit[comp[p]] += scale[p];
+      for (let c = 0; c < count; c++) limit[c] = (limit[c] / area[c]) * minArea;
+    }
+    for (let c = 0; c < count; c++) if (area[c] < (limit ? limit[c] : minArea)) small.push(c);
     if (small.length === 0 || count === 1) return;
     small.sort((a, b) => area[a] - area[b]);
 
@@ -110,8 +124,12 @@ export function mergeSmallRegions(ids: Uint8Array, w: number, h: number, minArea
         }
       }
       let best = -1, bl = 0;
+      let bd = Infinity;
       for (const [qc, len] of borders) {
-        if (len > bl || (len === bl && best >= 0 && cur[qc] > cur[best])) { bl = len; best = qc; }
+        const d = colors ? colorDistance(colors, color[c], color[qc]) : 0;
+        if (d < bd || (d === bd && (len > bl || (len === bl && best >= 0 && cur[qc] > cur[best])))) {
+          bd = d; bl = len; best = qc;
+        }
       }
       if (best < 0) continue;
       for (let i = start[c]; i < start[c + 1]; i++) {

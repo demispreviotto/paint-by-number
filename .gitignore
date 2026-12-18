@@ -8,6 +8,7 @@ out/
 
 # personal data: photos, saved projects and anything exported from them must never be committed
 projects/
+examples/
 public/
 *.pbn.json
 *.jpg

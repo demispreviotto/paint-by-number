@@ -61,15 +61,17 @@ function mulberry32(seed: number) {
 }
 
 /** k-means++ then Lloyd iterations in CIELAB on a subsample. Deterministic for a given seed. */
-export function kmeansLab(lab: Float32Array, k: number, seed = 1): Float32Array {
+export function kmeansLab(lab: Float32Array, k: number, seed = 1, weights?: Float32Array): Float32Array {
   const n = lab.length / 3;
   const sn = Math.min(n, 40000);
   const sample = new Float32Array(sn * 3);
+  const sw = new Float32Array(sn).fill(1); // heavier pixels attract more colors
   for (let i = 0; i < sn; i++) {
     const src = Math.floor((i * n) / sn) * 3;
     sample[i * 3] = lab[src];
     sample[i * 3 + 1] = lab[src + 1];
     sample[i * 3 + 2] = lab[src + 2];
+    if (weights) sw[i] = weights[src / 3];
   }
   const rng = mulberry32(seed);
   const cent = new Float32Array(k * 3);
@@ -85,7 +87,7 @@ export function kmeansLab(lab: Float32Array, k: number, seed = 1): Float32Array 
       const db = sample[i * 3 + 2] - cent[c * 3 + 2];
       const dd = dl * dl + da * da + db * db;
       if (dd < d2[i]) d2[i] = dd;
-      sum += d2[i];
+      sum += d2[i] * sw[i];
     }
     if (c + 1 < k) {
       if (sum === 0) {
@@ -94,7 +96,7 @@ export function kmeansLab(lab: Float32Array, k: number, seed = 1): Float32Array 
         let r = rng() * sum;
         pick = sn - 1;
         for (let i = 0; i < sn; i++) {
-          r -= d2[i];
+          r -= d2[i] * sw[i];
           if (r <= 0) { pick = i; break; }
         }
       }
@@ -102,16 +104,16 @@ export function kmeansLab(lab: Float32Array, k: number, seed = 1): Float32Array 
   }
 
   const sums = new Float64Array(k * 3);
-  const counts = new Uint32Array(k);
+  const counts = new Float64Array(k);
   for (let iter = 0; iter < 15; iter++) {
     sums.fill(0);
     counts.fill(0);
     for (let i = 0; i < sn; i++) {
       const c = nearest(sample, i * 3, cent, k);
-      sums[c * 3] += sample[i * 3];
-      sums[c * 3 + 1] += sample[i * 3 + 1];
-      sums[c * 3 + 2] += sample[i * 3 + 2];
-      counts[c]++;
+      sums[c * 3] += sample[i * 3] * sw[i];
+      sums[c * 3 + 1] += sample[i * 3 + 1] * sw[i];
+      sums[c * 3 + 2] += sample[i * 3 + 2] * sw[i];
+      counts[c] += sw[i];
     }
     let moved = 0;
     for (let c = 0; c < k; c++) {

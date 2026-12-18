@@ -2,6 +2,7 @@ import type {
   ColorStat, Lab, PaletteColor, PipelineParams, PipelineResult, RasterImage, Region,
 } from "../types.ts";
 import { labToHex, labToRgb } from "./color.ts";
+import { buildImportance, type FocusEllipse } from "./focus.ts";
 import { computeLabels } from "./labels.ts";
 import { assignNearest, blurLab, imageToLab, kmeansLab } from "./quantize.ts";
 import { labelComponents, mergeSmallRegions, modeFilter } from "./regions.ts";
@@ -15,12 +16,13 @@ export const DEFAULT_PARAMS: PipelineParams = {
   canvasHeightCm: 30,
   coverageCm2PerMl: 20, // ~2 coats of acrylic
   extraPaintPct: 20,
+  subjectDetail: 2.5,
   labelFontMm: 2.5,
   lineWidthMm: 0.2,
 };
 
 /** Image -> palette + region map + vector contours + label positions. Pure and synchronous. */
-export function runPipeline(img: RasterImage, params: PipelineParams): PipelineResult {
+export function runPipeline(img: RasterImage, params: PipelineParams, focus: FocusEllipse[] = []): PipelineResult {
   const { width: w, height: h } = img;
   const n = w * h;
   const k = Math.max(2, Math.min(64, Math.round(params.k)));
@@ -33,12 +35,26 @@ export function runPipeline(img: RasterImage, params: PipelineParams): PipelineR
   const s = pxPerMm / 1.75;
   const blurRadius = Math.floor((params.smoothing / 4) * s);
   const labForClustering = blurLab(lab, w, h, blurRadius);
-  const centroids = kmeansLab(labForClustering, k);
+  // Subject areas (if any): they get more say in the palette, and the background gets bigger pieces.
+  // Pieces inside never drop below the base size (smaller ones could not hold a number), and smoothing
+  // stays on everywhere: turning either off produced specks and a worse result.
+  const detail = Math.max(1, params.subjectDetail);
+  const marked = buildImportance(w, h, focus); // also used to score the subject, even at detail 1
+  const importance = detail > 1 ? marked : null;
+  let weights: Float32Array | undefined;
+  let areaScale: Float32Array | undefined;
+  if (importance) {
+    weights = Float32Array.from(importance, (m) => 1 + (detail - 1) * m);
+    // Minimum piece size: base inside, base * detail outside.
+    areaScale = Float32Array.from(importance, (m) => Math.max(1, Math.pow(detail, 1 - 2 * m)));
+  }
+
+  const centroids = kmeansLab(labForClustering, k, 1, weights);
   let ids = assignNearest(labForClustering, centroids, k);
 
   // 2. Cleanup: majority filter, then merge specks into neighbors.
   ids = modeFilter(ids, w, h, Math.round((params.smoothing / 2) * s));
-  mergeSmallRegions(ids, w, h, Math.max(1, Math.round(params.minRegionMm2 * pxPerMm * pxPerMm)));
+  mergeSmallRegions(ids, w, h, Math.max(1, Math.round(params.minRegionMm2 * pxPerMm * pxPerMm)), areaScale, importance ? centroids : undefined);
 
   // 3. Final palette: mean of the *original* Lab pixels per surviving cluster, ordered dark -> light.
   const sums = new Float64Array(k * 3);
@@ -82,5 +98,15 @@ export function runPipeline(img: RasterImage, params: PipelineParams): PipelineR
   }));
   for (const r of regions) stats[r.colorId - 1].regionCount++;
 
-  return { width: w, height: h, palette, colorMap, regionMap: comp, regions, contours, stats };
+  // Color error against the source (mean CIE76 delta E, lower is closer), to compare settings.
+  let errAll = 0, errSubject = 0, subjectPx = 0;
+  for (let i = 0; i < n; i++) {
+    const t = palette[colorMap[i]].lab;
+    const e = Math.hypot(lab[i * 3] - t[0], lab[i * 3 + 1] - t[1], lab[i * 3 + 2] - t[2]);
+    errAll += e;
+    if (marked && marked[i] > 0.5) { errSubject += e; subjectPx++; }
+  }
+  const colorError = { overall: errAll / n, subject: subjectPx ? errSubject / subjectPx : null };
+
+  return { width: w, height: h, palette, colorMap, regionMap: comp, regions, contours, stats, colorError };
 }

@@ -24,6 +24,8 @@ export interface PipelineParams {
   coverageCm2PerMl: number;
   /** Extra paint on top of the computed amount for waste and uneven use by hand, %. */
   extraPaintPct: number;
+  /** 1..4. Palette priority of marked subject areas, and how much bigger background pieces get. 1 = off. */
+  subjectDetail: number;
   /** Printed height of the digits on the physical canvas, mm. Same for every label. */
   labelFontMm: number;
   /** Printed width of the outline strokes on the physical canvas, mm. */
@@ -77,6 +79,8 @@ export interface PipelineResult {
   /** SVG path `d` strings; every shared boundary appears exactly once. */
   contours: string[];
   stats: ColorStat[];
+  /** Mean color difference (CIE76) from the source image; `subject` is null if nothing is marked. */
+  colorError: { overall: number; subject: number | null };
 }
 
 /** JSON handed to the Kubelka-Munk mixer / ESP32 dispenser step. */

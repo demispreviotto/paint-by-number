@@ -1,3 +1,4 @@
+import type { FocusEllipse } from "./pipeline/focus.ts";
 import type { PipelineParams } from "./types.ts";
 
 export interface CropState { cx: number; cy: number; zoom: number }
@@ -15,6 +16,8 @@ export interface ProjectFile {
   lockRatio: boolean;
   /** Crop window: center as fractions of the photo, zoom >= 1. Its shape always follows the canvas. */
   crop: CropState;
+  /** Marked subject ovals, as fractions of the original photo (they follow the crop). */
+  focus: FocusEllipse[];
   image: { name: string; dataUrl: string } | null;
 }
 
@@ -46,6 +49,9 @@ export function parseProject(text: string, defaults: PipelineParams, defaultDpi:
     cy: num(raw.crop?.cy, 0, 1, DEFAULT_CROP.cy),
     zoom: num(raw.crop?.zoom, 1, MAX_CROP_ZOOM, 1),
   };
+  const focus: FocusEllipse[] = (Array.isArray(raw.focus) ? raw.focus : []).slice(0, 20).map((f: any) => ({
+    cx: num(f?.cx, 0, 1, 0.5), cy: num(f?.cy, 0, 1, 0.5), rx: num(f?.rx, 0, 1, 0), ry: num(f?.ry, 0, 1, 0),
+  })).filter((f: FocusEllipse) => f.rx > 0 && f.ry > 0);
   const img = raw.image;
   const image =
     img && typeof img.dataUrl === "string" && img.dataUrl.startsWith("data:image/")
@@ -59,6 +65,7 @@ export function parseProject(text: string, defaults: PipelineParams, defaultDpi:
     workingDpi,
     lockRatio: raw.lockRatio !== false,
     crop,
+    focus,
     image,
   };
 }

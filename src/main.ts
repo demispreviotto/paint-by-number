@@ -3,6 +3,7 @@ import { buildMixerPayload, buildSvg, paintTotals } from "./pipeline/export.ts";
 import { DEFAULT_PARAMS } from "./pipeline/run.ts";
 import { DEFAULT_CROP, MAX_CROP_ZOOM, parseProject, PROJECT_EXTENSION, serializeProject } from "./project.ts";
 import type { CropState } from "./project.ts";
+import type { FocusEllipse } from "./pipeline/focus.ts";
 import type { PipelineParams, PipelineResult, RasterImage } from "./types.ts";
 import type { WorkerRequest, WorkerResponse } from "./worker.ts";
 
@@ -14,6 +15,8 @@ let workingDpi = 100;
 const MAX_PIXELS = 8e6;
 let source: HTMLImageElement | null = null;
 let crop: CropState = { ...DEFAULT_CROP };
+let focusAreas: FocusEllipse[] = []; // fractions of the original photo
+let marking = false; // Original tab: drag draws a subject oval instead of panning the crop
 let working: RasterImage | null = null;
 let result: PipelineResult | null = null;
 let view: View = "original";
@@ -45,7 +48,7 @@ function setBusy(b: boolean) {
 }
 
 // ---- controls ----
-const sliders = ["k", "smoothing", "minRegionMm2", "workingDpi", "labelFontMm", "lineWidthMm"] as const;
+const sliders = ["k", "smoothing", "minRegionMm2", "workingDpi", "labelFontMm", "lineWidthMm", "subjectDetail"] as const;
 const numbers = ["canvasWidthCm", "canvasHeightCm", "coverageCm2PerMl", "extraPaintPct"] as const;
 const numberMin: Record<(typeof numbers)[number], number> = {
   canvasWidthCm: 1, canvasHeightCm: 1, coverageCm2PerMl: 0.1, extraPaintPct: 0,
@@ -138,6 +141,7 @@ function loadImage(dataUrl: string, name: string, fitCanvas: boolean) {
     sourceDataUrl = dataUrl;
     if (fitCanvas) {
       crop = { ...DEFAULT_CROP };
+      focusAreas = [];
       syncControls();
     }
     if (fitCanvas && lock.checked) {
@@ -193,6 +197,7 @@ function openProjectText(text: string, name: string) {
     lock.checked = p.lockRatio;
     ratio = params.canvasWidthCm / params.canvasHeightCm;
     crop = { ...p.crop };
+    focusAreas = p.focus.map((f) => ({ ...f }));
     syncControls();
     if (p.image) loadImage(p.image.dataUrl, p.image.name, false);
     else setStatus("Project opened (it has no image; upload one).");
@@ -228,6 +233,7 @@ $("save-project").addEventListener("click", async () => {
     workingDpi,
     lockRatio: lock.checked,
     crop: { ...crop },
+    focus: focusAreas,
     image: sourceDataUrl ? { name: sourceName, dataUrl: "" } : null,
   }));
   try {
@@ -265,6 +271,7 @@ $("export-project").addEventListener("click", async () => {
     workingDpi,
     lockRatio: lock.checked,
     crop: { ...crop },
+    focus: focusAreas,
     image: sourceDataUrl ? { name: sourceName, dataUrl: sourceDataUrl } : null,
   });
   const suggested = sourceName.replace(/\.[^.]+$/, "") + PROJECT_EXTENSION;
@@ -323,7 +330,7 @@ function run() {
   if (busy) { worker.terminate(); worker = spawnWorker(); }
   setBusy(true);
   setStatus("Recalculating…");
-  const req: WorkerRequest = { id, image: working, params: { ...params } };
+  const req: WorkerRequest = { id, image: working, params: { ...params }, focus: focusInWorkingImage() };
   worker.postMessage(req); // structured clone: keeps `working` for later re-runs
   renderView();
 }
@@ -336,7 +343,8 @@ function onResult(e: MessageEvent<WorkerResponse>) {
   result = msg.result;
   const visible = result.regions.filter((r) => r.label.visible).length;
   const effDpi = Math.round(result.width / (params.canvasWidthCm / 2.54));
-  setStatus(`${result.width}×${result.height}px (${effDpi} DPI on canvas) · ${result.palette.length} colors · ${result.regions.length} regions (${visible} labeled)`);
+  setStatus(`${result.width}×${result.height}px (${effDpi} DPI on canvas) · ${result.palette.length} colors · ${result.regions.length} regions (${visible} labeled) · color error ${result.colorError.overall.toFixed(1)}` +
+    (result.colorError.subject === null ? "" : ` (subject ${result.colorError.subject.toFixed(1)})`));
   $<HTMLButtonElement>("dl-svg").disabled = false;
   $<HTMLButtonElement>("dl-json").disabled = false;
   renderLegend();
@@ -417,6 +425,27 @@ function updateFrame() {
   f.style.top = oy + r.y * s + "px";
   f.style.width = r.w * s + "px";
   f.style.height = r.h * s + "px";
+  const nw = source.naturalWidth, nh = source.naturalHeight;
+  framer.querySelectorAll(".focus").forEach((n) => n.remove());
+  for (const a of focusAreas) {
+    const o = document.createElement("div");
+    o.className = "focus";
+    o.style.left = ox + (a.cx - a.rx) * nw * s + "px";
+    o.style.top = oy + (a.cy - a.ry) * nh * s + "px";
+    o.style.width = 2 * a.rx * nw * s + "px";
+    o.style.height = 2 * a.ry * nh * s + "px";
+    framer.append(o);
+  }
+}
+
+/** Marked ovals re-expressed relative to the cropped working image. */
+function focusInWorkingImage(): FocusEllipse[] {
+  if (!source) return [];
+  const r = cropRect(), nw = source.naturalWidth, nh = source.naturalHeight;
+  return focusAreas.map((a) => ({
+    cx: (a.cx * nw - r.x) / r.w, cy: (a.cy * nh - r.y) / r.h,
+    rx: (a.rx * nw) / r.w, ry: (a.ry * nh) / r.h,
+  }));
 }
 
 function buildFramer(): HTMLDivElement {
@@ -432,12 +461,35 @@ function buildFramer(): HTMLDivElement {
   new ResizeObserver(updateFrame).observe(el);
 
   let drag: { x: number; y: number } | null = null;
+  // Marking: the drag's start and end are opposite corners of the oval's bounding box.
+  let mark: { x: number; y: number; area: FocusEllipse } | null = null;
+  const photoPoint = (e: PointerEvent) => {
+    const box = el.getBoundingClientRect(), { s, ox, oy } = frameGeom();
+    const clamp = (v: number) => Math.min(1, Math.max(0, v));
+    return {
+      x: clamp((e.clientX - box.left - ox) / (s * source!.naturalWidth)),
+      y: clamp((e.clientY - box.top - oy) / (s * source!.naturalHeight)),
+    };
+  };
   el.addEventListener("pointerdown", (e) => {
+    if (marking && source) {
+      const p = photoPoint(e);
+      mark = { ...p, area: { cx: p.x, cy: p.y, rx: 0, ry: 0 } };
+      focusAreas.push(mark.area);
+      el.setPointerCapture(e.pointerId);
+      return;
+    }
     drag = { x: e.clientX, y: e.clientY };
     el.setPointerCapture(e.pointerId);
     el.classList.add("dragging");
   });
   el.addEventListener("pointermove", (e) => {
+    if (mark) {
+      const p = photoPoint(e);
+      Object.assign(mark.area, { cx: (mark.x + p.x) / 2, cy: (mark.y + p.y) / 2, rx: Math.abs(p.x - mark.x) / 2, ry: Math.abs(p.y - mark.y) / 2 });
+      updateFrame();
+      return;
+    }
     if (!drag || !source) return;
     const { s } = frameGeom();
     crop.cx += (e.clientX - drag.x) / (s * source.naturalWidth);
@@ -446,6 +498,14 @@ function buildFramer(): HTMLDivElement {
     updateFrame();
   });
   const end = () => {
+    if (mark) {
+      // A plain click is not an area.
+      if (mark.area.rx < 0.005 || mark.area.ry < 0.005) focusAreas.splice(focusAreas.indexOf(mark.area), 1);
+      else schedule(false);
+      mark = null;
+      updateFrame();
+      return;
+    }
     if (!drag) return;
     drag = null;
     el.classList.remove("dragging");
@@ -463,6 +523,19 @@ function buildFramer(): HTMLDivElement {
   }, { passive: false });
   return el;
 }
+
+$("mark-subject").addEventListener("click", () => {
+  marking = !marking;
+  $("mark-subject").classList.toggle("on", marking);
+  $("stage").classList.toggle("marking", marking);
+  if (marking) { view = "original"; renderView(); }
+});
+$("clear-subject").addEventListener("click", () => {
+  if (!focusAreas.length) return;
+  focusAreas = [];
+  updateFrame();
+  schedule(false);
+});
 
 function toCanvas(w: number, h: number, data: Uint8ClampedArray): HTMLCanvasElement {
   const c = document.createElement("canvas");

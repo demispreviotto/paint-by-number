@@ -111,5 +111,5 @@ function projectsApi(): Plugin {
 export default defineConfig({
   plugins: [projectsApi()],
   // Saving a project must never make the dev server reload the page mid-write.
-  server: { watch: { ignored: ["**/projects/**", "**/out/**"] } },
+  server: { watch: { ignored: ["**/projects/**", "**/out/**", "**/examples/**"] } },
 });
