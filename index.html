@@ -16,6 +16,15 @@
       <label>Number height on canvas (mm) <output id="o-labelFontMm"></output><input id="labelFontMm" type="range" min="1.5" max="8" step="0.5" /></label>
       <label>Line width on canvas (mm) <output id="o-lineWidthMm"></output><input id="lineWidthMm" type="range" min="0.05" max="1" step="0.05" /></label>
       <fieldset>
+        <legend>Subject</legend>
+        <div class="row">
+          <button id="mark-subject">Mark subject</button>
+          <button id="clear-subject">Clear</button>
+        </div>
+        <label>Subject detail <output id="o-subjectDetail"></output><input id="subjectDetail" type="range" min="1" max="4" step="0.5" /></label>
+        <small class="hint">Turn on "Mark subject", then drag an oval over the face or subject on the Original tab. The subject gets priority for colors, and the background gets bigger, simpler pieces.</small>
+      </fieldset>
+      <fieldset>
         <legend>Physical canvas</legend>
         <div class="row">
           <label>Width cm <input id="canvasWidthCm" type="number" min="1" step="1" /></label>
