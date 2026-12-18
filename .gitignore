@@ -1,0 +1,21 @@
+# build + dependencies
+node_modules/
+dist/
+out/
+
+# local tooling
+.claude/
+
+# personal data: photos, saved projects and anything exported from them must never be committed
+projects/
+public/
+*.pbn.json
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.webp
+*.gif
+*.bmp
+*.svg
+mixer-payload*.json

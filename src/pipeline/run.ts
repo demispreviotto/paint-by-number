@@ -1,0 +1,86 @@
+import type {
+  ColorStat, Lab, PaletteColor, PipelineParams, PipelineResult, RasterImage, Region,
+} from "../types.ts";
+import { labToHex, labToRgb } from "./color.ts";
+import { computeLabels } from "./labels.ts";
+import { assignNearest, blurLab, imageToLab, kmeansLab } from "./quantize.ts";
+import { labelComponents, mergeSmallRegions, modeFilter } from "./regions.ts";
+import { traceContours } from "./trace.ts";
+
+export const DEFAULT_PARAMS: PipelineParams = {
+  k: 16,
+  smoothing: 4,
+  minRegionMm2: 20,
+  canvasWidthCm: 40,
+  canvasHeightCm: 30,
+  coverageCm2PerMl: 20, // ~2 coats of acrylic
+  extraPaintPct: 20,
+  labelFontMm: 2.5,
+  lineWidthMm: 0.2,
+};
+
+/** Image -> palette + region map + vector contours + label positions. Pure and synchronous. */
+export function runPipeline(img: RasterImage, params: PipelineParams): PipelineResult {
+  const { width: w, height: h } = img;
+  const n = w * h;
+  const k = Math.max(2, Math.min(64, Math.round(params.k)));
+
+  // 1. Perceptual quantization (CIELAB k-means), on a lightly blurred copy to resist noise.
+  const lab = imageToLab(img);
+  // Everything pixel-based is expressed against the physical canvas so results don't depend on DPI.
+  // `s` = working pixels per mm relative to the 1.75 px/mm the defaults were tuned at.
+  const pxPerMm = w / (params.canvasWidthCm * 10);
+  const s = pxPerMm / 1.75;
+  const blurRadius = Math.floor((params.smoothing / 4) * s);
+  const labForClustering = blurLab(lab, w, h, blurRadius);
+  const centroids = kmeansLab(labForClustering, k);
+  let ids = assignNearest(labForClustering, centroids, k);
+
+  // 2. Cleanup: majority filter, then merge specks into neighbors.
+  ids = modeFilter(ids, w, h, Math.round((params.smoothing / 2) * s));
+  mergeSmallRegions(ids, w, h, Math.max(1, Math.round(params.minRegionMm2 * pxPerMm * pxPerMm)));
+
+  // 3. Final palette: mean of the *original* Lab pixels per surviving cluster, ordered dark -> light.
+  const sums = new Float64Array(k * 3);
+  const counts = new Uint32Array(k);
+  for (let i = 0; i < n; i++) {
+    const c = ids[i];
+    sums[c * 3] += lab[i * 3];
+    sums[c * 3 + 1] += lab[i * 3 + 1];
+    sums[c * 3 + 2] += lab[i * 3 + 2];
+    counts[c]++;
+  }
+  const used: number[] = [];
+  for (let c = 0; c < k; c++) if (counts[c] > 0) used.push(c);
+  used.sort((a, b) => sums[a * 3] / counts[a] - sums[b * 3] / counts[b]);
+  const remap = new Uint8Array(k);
+  const palette: PaletteColor[] = used.map((c, i) => {
+    remap[c] = i;
+    const l: Lab = [sums[c * 3] / counts[c], sums[c * 3 + 1] / counts[c], sums[c * 3 + 2] / counts[c]];
+    return { id: i + 1, hex: labToHex(l), rgb: labToRgb(l[0], l[1], l[2]), lab: l };
+  });
+  const colorMap = new Uint8Array(n);
+  for (let i = 0; i < n; i++) colorMap[i] = remap[ids[i]];
+
+  // 4. Regions, contours, label anchors.
+  const { comp, count, area, color } = labelComponents(colorMap, w, h);
+  // One digit height for every number: params.labelFontMm converted to working-resolution px.
+  const digitHeight = Math.max(1, params.labelFontMm * pxPerMm);
+  const digits = Uint8Array.from(color, (c) => String(c + 1).length); // per region: 1-digit ids fit tighter
+  const labels = computeLabels(comp, w, h, count, digitHeight, params.lineWidthMm * pxPerMm, digits);
+  const regions: Region[] = [];
+  for (let r = 0; r < count; r++) {
+    regions.push({ id: r, colorId: color[r] + 1, area: area[r], label: labels[r] });
+  }
+  const contours = traceContours(comp, w, h, Math.max(2, Math.round(3 * s)));
+
+  const stats: ColorStat[] = palette.map((p, i) => ({
+    colorId: p.id,
+    pixelCount: counts[used[i]],
+    areaShare: counts[used[i]] / n,
+    regionCount: 0,
+  }));
+  for (const r of regions) stats[r.colorId - 1].regionCount++;
+
+  return { width: w, height: h, palette, colorMap, regionMap: comp, regions, contours, stats };
+}
